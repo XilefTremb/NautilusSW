@@ -22,8 +22,11 @@ class StateMachine:
 
     def __init__(self, node: Node, detection_store: DetectionStore, use_sim: bool, mission_offset_timer: float = 0.0):
         self.node = node
+        self.use_sim = use_sim
         self.detection_store = detection_store
         self.mission_offset_timer = mission_offset_timer
+
+        self.use_sim = use_sim
 
         if use_sim:
             from .mission_objectives_sim import mission_list, Objective, ActionType, role_choice
@@ -43,6 +46,10 @@ class StateMachine:
             self.dropper_choice = ObjectID.FIRE
             self.second_dropper_choice = ObjectID.BLOOD
 
+        self.monitor_outcomes = {}
+        self.monitor_events = []
+        self.monitor_started = None
+        self.monitor_finished = None
         self.objective_index = 0
         self.current_objective: Optional[Objective] = None
         self.target_ids: Optional[list[ObjectID]] = None
@@ -251,7 +258,10 @@ class StateMachine:
 
         elif self.current_objective.action.type == self.ActionType.FIRE_TORPEDO:
 
-            if self.current_objective.name == "torpedoFiringPositioning1":
+            if self.use_sim:
+                self.target_ids=[ObjectID.TORPEDO]
+
+            elif self.current_objective.name == "torpedoFiringPositioning1":
                 self.target_ids = ([ObjectID.BLOOD] if self.role_choice == ObjectID.SOS_SAFETY
                     else [ObjectID.FIRE] )
 
@@ -344,7 +354,9 @@ class StateMachine:
 
         if self.current_objective.action.type == self.ActionType.FIRE_TORPEDO:
             if not self.current_objective.action.fired:
-                if self.current_objective.name == "torpedoFiringPositioning1":
+                if self.use_sim:
+                    self.node.publish_sim_torpedo_trigger()
+                elif self.current_objective.name == "torpedoFiringPositioning1":
                     self.node.get_logger().info('Launching torpedo no 1!')
                     self.node.publish_servo_cmd(ServoEnum.TORPEDO_ID, ServoEnum.TORPEDO_L_PWM)
 
@@ -450,10 +462,11 @@ class StateMachine:
             if self.state_lifespan <= self.current_objective.action.min_lifespan_s:
                 return False
 
-            self.node.publish_servo_cmd(
-                ServoEnum.TORPEDO_ID,
-                ServoEnum.TORPEDO_INIT_PWM
-            )
+            if not self.use_sim:
+                self.node.publish_servo_cmd(
+                    ServoEnum.TORPEDO_ID,
+                    ServoEnum.TORPEDO_INIT_PWM
+                )
 
             return True
         
@@ -551,6 +564,22 @@ class StateMachine:
 
     def state_changed(self, event):
         self.state_start_time = time.monotonic()
+        trigger = event.event.name
+        if trigger == 'start_mission':
+            self.monitor_started = self.state_start_time
+        elif trigger == 'action_done':
+            self.monitor_outcomes[self.objective_index - 1] = 'COMPLETED'
+        elif trigger == 'skip_to_next_objective':
+            self.monitor_outcomes[self.objective_index - 1] = 'SKIPPED'
+        if self.state == 'MISSION_COMPLETE':
+            self.monitor_finished = self.state_start_time
+        self.monitor_events.append({
+            'elapsed_s': self.state_start_time - (self.monitor_started or self.state_start_time),
+            'objective': self.current_objective.name if self.current_objective else '',
+            'transition': f'{event.transition.source} → {event.transition.dest}',
+            'trigger': trigger,
+        })
+        self.monitor_events = self.monitor_events[-30:]
         self.node.get_logger().info('\n')
         self.node.get_logger().info(f'Entered state {self.state}')
         self.node.get_logger().info(f'Transition: {event.transition.source} -> {event.transition.dest}, current state: {self.state}')
